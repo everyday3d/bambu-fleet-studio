@@ -47,7 +47,7 @@ from homeassistant.helpers.storage import Store
 from homeassistant.helpers.typing import ConfigType
 
 DOMAIN = "bambu_fleet_studio"
-VERSION = "1.4.15"
+VERSION = "1.4.16"
 CONFIG_SCHEMA = cv.empty_config_schema(DOMAIN)
 GITHUB_RELEASES_API = "https://api.github.com/repos/everyday3d/bambu-fleet-studio/releases/latest"
 GITHUB_RELEASES_WEB = "https://github.com/everyday3d/bambu-fleet-studio/releases/latest"
@@ -427,6 +427,21 @@ def get_or_create_rtsps_bridge(host: str, access_code: str, port: int = 322, pat
     return f"rtsp://127.0.0.1:{bridge.local_port}{path}"
 
 
+# HMS notices about connected software, not the printer: (attr, code).
+# 0500-0500-0001-0031 "Studio / Suite is not compatible with this device" comes and goes while Studio is open.
+IGNORED_HMS = {(0x05000500, 0x00010031)}
+# A fault that was reported within this many seconds does not alert again.
+FAULT_REPEAT_QUIET_S = 600
+
+
+def _hms_key(entry: Any) -> tuple:
+    """(attr, code) of an HMS entry, for comparing entries between reports."""
+    try:
+        return (int(entry.get("attr", 0)), int(entry.get("code", 0)))
+    except Exception:
+        return (str(entry), 0)
+
+
 def _tray_colors(tray: dict) -> list[str]:
     """All colours of a spool as RRGGBBAA. Multi-colour spools list them in "cols"."""
     cols = tray.get("cols")
@@ -489,6 +504,8 @@ class BambuPrinterRuntime:
         self._no_full_warned: bool = False
         # False until the first hms/print_error report on a connection; that report is a baseline, not an alert.
         self._fault_baselined: bool = False
+        # When each fault code was last reported, so a code that drops off and returns alerts only once.
+        self._fault_seen: dict[tuple, float] = {}
         # Diagnostics (shown in Settings > Devices & services > Fleet Studio > Download diagnostics)
         self._diag_events: deque = deque(maxlen=60)
         self._msg_total: int = 0
@@ -1047,6 +1064,49 @@ class BambuPrinterRuntime:
         except Exception:
             return "0"
 
+    def _update_faults(self, p: dict, now: float) -> tuple[bool, bool]:
+        """Store the reported faults and return (new serious HMS fault, new print error)."""
+        had_baseline = self._fault_baselined
+        hms = p.get("hms")
+        has_hms = isinstance(hms, list)
+        has_error = False
+        error = self.print_error
+        if "print_error" in p:
+            try:
+                error = int(p["print_error"])
+                has_error = True
+            except Exception:
+                pass
+
+        def _is_new(key: tuple) -> bool:
+            last = self._fault_seen.get(key)
+            return last is None or now - last > FAULT_REPEAT_QUIET_S
+
+        new_hms = False
+        new_error = False
+        if has_hms:
+            # What was active until this message counts as seen now, so a flicker stays quiet.
+            for e in self.hms_errors:
+                self._fault_seen[_hms_key(e)] = now
+            self.hms_errors = [e for e in hms if _hms_key(e) not in IGNORED_HMS]
+            for e in self.hms_errors:
+                key = _hms_key(e)
+                # Severity is the code's high word: 1 fatal, 2 serious, 3 common, 4 info (0 = unknown).
+                if _is_new(key) and (not isinstance(e, dict) or (key[1] >> 16) & 0xFFFF in (0, 1, 2)):
+                    new_hms = True
+                self._fault_seen[key] = now
+        if has_error:
+            if self.print_error:
+                self._fault_seen[("print_error", self.print_error)] = now
+            if error:
+                new_error = error != self.print_error and _is_new(("print_error", error))
+                self._fault_seen[("print_error", error)] = now
+            self.print_error = error
+        if has_hms or has_error:
+            # The first report after connecting is a baseline: entries the printer still remembers.
+            self._fault_baselined = True
+        return (had_baseline and new_hms, had_baseline and new_error)
+
     def _is_tray_active(self, unit_id: int, slot_idx: int, is_ht: bool) -> bool:
         """True when this AMS slot is the one feeding the active nozzle."""
         snow = self.extruder_snow.get(self.active_nozzle_index)
@@ -1380,32 +1440,7 @@ class BambuPrinterRuntime:
 
         prev_hms_count = len(self.hms_errors)
         prev_print_error = self.print_error
-        had_baseline = self._fault_baselined
-        if "hms" in p and isinstance(p["hms"], list):
-            self.hms_errors = p["hms"]
-            self._fault_baselined = True
-        if "print_error" in p:
-            try:
-                self.print_error = int(p["print_error"])
-                self._fault_baselined = True
-            except Exception:
-                pass
-
-        def _hms_severity(entry: Any) -> int:
-            """Bambu HMS severity from the code's high word: 1 fatal, 2 serious, 3 common, 4 info (0 = unknown)."""
-            try:
-                return (int(entry.get("code", 0)) >> 16) & 0xFFFF
-            except Exception:
-                return 0
-
-        # Only alert on real faults: ignore the first report after connecting (stale entries the printer
-        # still remembers), and ignore informational/common HMS notices (e.g. plate or filament hints).
-        new_serious_hms = False
-        if had_baseline and len(self.hms_errors) > prev_hms_count:
-            new_serious_hms = any(
-                _hms_severity(e) in (0, 1, 2) for e in self.hms_errors if isinstance(e, dict)
-            ) or any(not isinstance(e, dict) for e in self.hms_errors)
-        new_print_error = had_baseline and self.print_error != 0 and self.print_error != prev_print_error
+        new_serious_hms, new_print_error = self._update_faults(p, time.time())
 
         # Parse External Spool (vt_tray)
         vt = p.get("vt_tray")

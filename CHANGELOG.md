@@ -5,6 +5,11 @@ All notable changes to **Bambu Lab Fleet Studio** will be documented in this fil
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.4.16] - 2026-12-16
+
+### Fixed
+- **Repeated printer alerts**: A fault that dropped off and came back raised a new alert every time. It now alerts once, and again only after it has been gone for 10 minutes. The "Studio / Suite is not compatible with this device" notice (HMS 0500-0500-0001-0031) is about connected software, not the printer, and no longer raises an alert or shows on the card.
+
 ## [1.4.15] - 2026-11-28
 
 ### Fixed
